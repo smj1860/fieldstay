@@ -148,6 +148,35 @@ describe('handleWorkOrderCreated', () => {
     expect(result).toEqual({ work_order_id: 'wo_1' })
   })
 
+  it('tells the PM when the vendor text failed, with its own dedupe key, and not when it was merely skipped', async () => {
+    const dispatched = {
+      dispatched: true, vendorEmail: 'vendor@example.com', vendorName: 'Ace Plumbing',
+      woNumber: 'WO-1', propertyName: 'The Lakehouse',
+    }
+    ;(loadDispatchContext as ReturnType<typeof vi.fn>).mockResolvedValue(dispatched)
+    const event = {
+      data: { work_order_id: 'wo_3', property_id: 'prop_1', org_id: 'org_1', vendor_id: null, portal_enabled: true },
+    }
+
+    ;(sendVendorDispatchSms as ReturnType<typeof vi.fn>).mockResolvedValueOnce('failed')
+    await invokeHandler(handleWorkOrderCreated, { event, step: makeStep(), logger: defaultLogger })
+    expect(createPmNotification).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        orgId: 'org_1', type: 'work_order_vendor_sms_failed', severity: 'amber',
+        dedupeKey: 'wo-vendor-sms-failed-wo_3',
+      }),
+    )
+
+    ;(createPmNotification as ReturnType<typeof vi.fn>).mockClear()
+    ;(sendVendorDispatchSms as ReturnType<typeof vi.fn>).mockResolvedValueOnce('skipped')
+    await invokeHandler(handleWorkOrderCreated, { event, step: makeStep(), logger: defaultLogger })
+    expect(createPmNotification).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ type: 'work_order_vendor_sms_failed' }),
+    )
+  })
+
   it('skips vendor email/SMS and the PM alert when dispatch fails (no vendor email on file)', async () => {
     ;(loadDispatchContext as ReturnType<typeof vi.fn>).mockResolvedValue({
       dispatched: false, reason: 'no_vendor_email', vendorName: 'Ace Plumbing',

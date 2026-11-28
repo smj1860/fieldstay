@@ -48,9 +48,28 @@ export const handleWorkOrderCreated = inngest.createFunction(
 
         // ── Step 3: Send vendor SMS (non-fatal) — send alongside email when
         // vendor has a mobile number ────────────────────────────────────────
-        await step.run('send-vendor-sms', async () => {
-          await sendVendorDispatchSms(org_id, dispatchResult)
+        const smsOutcome = await step.run('send-vendor-sms', async () => {
+          return sendVendorDispatchSms(org_id, dispatchResult)
         })
+
+        // ── Step 3b: Tell the PM when the text did not go out ──────────────
+        // Its own step: a failure creating the notification retries only this
+        // step and can never resend the text. The vendor still has the email,
+        // so this is amber, not red.
+        if (smsOutcome === 'failed') {
+          await step.run('notify-pm-sms-failed', async () => {
+            const supabase = createServiceClient({ system: 'inngest:work-order-events' })
+            await createPmNotification(supabase, {
+              orgId:     org_id,
+              type:      'work_order_vendor_sms_failed',
+              title:     `Vendor text not sent: ${dispatchResult.woNumber} · ${dispatchResult.propertyName}`,
+              subtitle:  `${dispatchResult.vendorName} was emailed, but the text message failed. Call them if this is urgent.`,
+              href:      `/maintenance/${work_order_id}`,
+              severity:  'amber',
+              dedupeKey: `wo-vendor-sms-failed-${work_order_id}`,
+            })
+          })
+        }
       }
 
       // ── Step 4: Notify PM of dispatch outcome ──────────────────────────────

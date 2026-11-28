@@ -249,16 +249,25 @@ export async function sendVendorDispatchEmail(
  * Non-fatal by design — a Telnyx failure here must not abort the rest of
  * handleWorkOrderCreated (notify-pm, Stripe Connect invite), so errors are
  * caught and logged rather than thrown.
+ *
+ * Returns what happened so the caller can tell the PM when it FAILED. Only
+ * 'failed' means a text was attempted and did not go out: 'skipped' covers no
+ * phone, an unusable number, and SMS switched off (SMS_ENABLED), none of which
+ * is an incident. Before this returned anything, a rejected Telnyx key left the
+ * vendor with no text and the PM with no signal beyond a Sentry issue
+ * (CUSHION-1X, 2026-11-28).
  */
+export type VendorSmsOutcome = 'sent' | 'skipped' | 'failed'
+
 export async function sendVendorDispatchSms(
   orgId:   string,
   context: Extract<DispatchContext, { dispatched: true }>,
-): Promise<void> {
-  if (!context.vendorPhone) return
+): Promise<VendorSmsOutcome> {
+  if (!context.vendorPhone) return 'skipped'
 
   const { normalizePhoneToE164, sendSMS } = await import('@/lib/sms/telnyx')
   const e164 = normalizePhoneToE164(context.vendorPhone)
-  if (!e164) return
+  if (!e164) return 'skipped'
 
   const nteLine    = context.nteAmount > 0 ? `\nNTE: $${context.nteAmount.toLocaleString()}` : ''
   const windowLine = context.vendorWindow
@@ -278,9 +287,11 @@ export async function sendVendorDispatchSms(
       window_line:   windowLine,
       portal_url:    context.publicUrl,
     })
-    await sendSMS(e164, smsBody, { orgId })
+    const result = await sendSMS(e164, smsBody, { orgId })
+    return result.sent ? 'sent' : 'skipped'
   } catch (smsErr) {
     console.error('[WO dispatch-to-vendor] SMS failed (non-fatal):', smsErr)
     reportError(smsErr, { site: 'inngest.work-order-dispatch.sms', orgId })
+    return 'failed'
   }
 }
