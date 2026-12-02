@@ -5,11 +5,16 @@ import { unwrapCount, unwrapList } from '@/lib/supabase/unwrap'
 import type { createServiceClient } from '@/lib/supabase/server'
 import type { AgentTask } from '@/types/database'
 import type { Json } from '@/types/database.generated'
-import { isAutonomy, isSettingsTeam, type AutonomyLevel, type TaskOrigin, type WorkerTeam } from './constants'
+import { DRAFT_TASK_TYPE, isAutonomy, isSettingsTeam, type AutonomyLevel, type TaskOrigin, type WorkerTeam } from './constants'
 import {
+  MANAGER_APPROVAL_NOTE,
+  MANAGER_APPROVED_TASK_TYPES,
+  autoApprovalPaused,
+  AUTO_APPROVAL_WINDOW,
   budgetVerdict,
   centralDayStart,
   childDepth,
+  draftCapVerdict,
   estimateCostCents,
   finishStatus,
   isTeamRunnable,
@@ -83,7 +88,7 @@ export interface EnqueueInput {
 
 export type EnqueueResult =
   | { ok: true;  id: string }
-  | { ok: false; reason: 'team_off' | 'too_deep' | 'task_cap' | 'cost_cap' | 'duplicate' }
+  | { ok: false; reason: 'team_off' | 'too_deep' | 'task_cap' | 'cost_cap' | 'draft_cap' | 'duplicate' }
 
 export async function enqueueTask(
   supabase: ServiceClient,
@@ -99,6 +104,11 @@ export async function enqueueTask(
 
   const budget = await checkBudget(supabase, settings, input.team, now)
   if (budget !== 'ok') return { ok: false, reason: budget }
+
+  // The daily draft allowance. A person asking for a draft by hand is not counted.
+  if (input.taskType === DRAFT_TASK_TYPE && input.origin !== 'human') {
+    if (await checkDraftCap(supabase, now) !== 'ok') return { ok: false, reason: 'draft_cap' }
+  }
 
   const { data, error } = await supabase
     .from('agent_tasks')
@@ -171,6 +181,106 @@ export async function checkBudget(
     spentCents:   spentTodayCents(rolled.rollup, team),
     costCapCents: setting.daily_cost_cap_cents,
   })
+}
+
+/** Drafts the agents started today, and drafts waiting on a person, against the daily allowance. */
+export async function readDraftCounts(supabase: ServiceClient, now: Date): Promise<{ createdToday: number; waiting: number }> {
+  const [created, waiting] = await Promise.all([
+    supabase.from('agent_tasks').select('id', { count: 'exact', head: true })
+      .eq('task_type', DRAFT_TASK_TYPE).neq('origin', 'human').gte('created_at', centralDayStart(now).toISOString()),
+    supabase.from('agent_tasks').select('id', { count: 'exact', head: true })
+      .eq('task_type', DRAFT_TASK_TYPE).in('status', ['needs_approval', 'approved']),
+  ])
+  return {
+    createdToday: unwrapCount(created, { site: `${SITE}.draftCap.created` }),
+    waiting:      unwrapCount(waiting, { site: `${SITE}.draftCap.waiting` }),
+  }
+}
+
+export async function checkDraftCap(supabase: ServiceClient, now: Date): Promise<'ok' | 'daily_cap' | 'pile_cap'> {
+  return draftCapVerdict(await readDraftCounts(supabase, now))
+}
+
+// ── the manager approves routine output ─────────────────────────────────────
+
+/**
+ * Approves one finished task on a person's behalf: needs_approval -> approved,
+ * recording the manager (not a person) as the decider through the note.
+ *
+ * The status filter on the UPDATE is the guard, exactly as it is for a person's
+ * click: if a person already decided it, this finds nothing to change. Only
+ * types on MANAGER_APPROVED_TASK_TYPES are ever approved here, and the caller has
+ * already checked the manager is on and not paused.
+ */
+export async function approveAsManager(
+  supabase: ServiceClient,
+  task: Pick<AgentTask, 'id' | 'team' | 'task_type'>,
+  now: Date = new Date(),
+): Promise<{ approved: boolean }> {
+  if (!MANAGER_APPROVED_TASK_TYPES.includes(task.task_type)) return { approved: false }
+
+  const { data, error } = await supabase
+    .from('agent_tasks')
+    .update({ status: 'approved', decided_by: null, decided_at: now.toISOString(), decision_note: MANAGER_APPROVAL_NOTE })
+    .eq('id', task.id)
+    .eq('status', 'needs_approval')
+    .select('id')
+    .maybeSingle()
+  if (error) {
+    reportError(error, { site: `${SITE}.approveAsManager`, extra: { taskId: task.id } })
+    throw error
+  }
+  if (!data) return { approved: false }
+
+  await announce({
+    name: 'gtm/task.approved',
+    data: { task_id: task.id, team: task.team, task_type: task.task_type, decided_by: 'manager' },
+  })
+  return { approved: true }
+}
+
+/** Whether the manager has approved things that then failed, often enough to stop approving. */
+export async function managerApprovalsPaused(supabase: ServiceClient): Promise<boolean> {
+  const res = await supabase
+    .from('agent_tasks')
+    .select('status')
+    .eq('decision_note', MANAGER_APPROVAL_NOTE)
+    .order('decided_at', { ascending: false })
+    // Reads a little past the window so settled outcomes still fill it when the newest are in flight.
+    .limit(AUTO_APPROVAL_WINDOW * 3)
+  return autoApprovalPaused(unwrapList<{ status: string }>(res, { site: `${SITE}.approvalsPaused` }).map((r) => r.status))
+}
+
+/** The most the backlog sweep approves in one run: a pace, since the drain works the rest over time. */
+const BACKLOG_SWEEP_LIMIT = 50
+
+/**
+ * Approves routine output that was already waiting when the manager was given
+ * this job (or that slipped past the worker), so nothing routine sits in the
+ * inbox. Same types, same guard, same note. Returns how many it approved.
+ */
+export async function approveRoutineBacklog(supabase: ServiceClient, now: Date = new Date()): Promise<{ approved: number }> {
+  const waitingRes = await supabase
+    .from('agent_tasks')
+    .select('id, team, task_type')
+    .eq('status', 'needs_approval')
+    .in('task_type', [...MANAGER_APPROVED_TASK_TYPES])
+    .order('created_at', { ascending: true })
+    .limit(BACKLOG_SWEEP_LIMIT)
+  const waiting = unwrapList<{ id: string; team: string; task_type: string }>(waitingRes, { site: `${SITE}.backlog.read` })
+  if (waiting.length === 0) return { approved: 0 }
+
+  const { data, error } = await supabase
+    .from('agent_tasks')
+    .update({ status: 'approved', decided_by: null, decided_at: now.toISOString(), decision_note: MANAGER_APPROVAL_NOTE })
+    .in('id', waiting.map((w) => w.id))
+    .eq('status', 'needs_approval')
+    .select('id')
+  if (error) {
+    reportError(error, { site: `${SITE}.backlog.approve` })
+    throw error
+  }
+  return { approved: data?.length ?? 0 }
 }
 
 // ── claim / finish / fail ───────────────────────────────────────────────────

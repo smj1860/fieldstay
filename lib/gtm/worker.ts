@@ -3,14 +3,16 @@ import { reportError } from '@/lib/observability/report-error'
 import type { createServiceClient } from '@/lib/supabase/server'
 import type { AgentTask } from '@/types/database'
 import type { WorkerTeam } from './constants'
-import { isTeamRunnable, settingFor, centralDayStart, type TeamSetting } from './policy'
+import { isTeamRunnable, settingFor, centralDayStart, managerMayApprove, type TeamSetting } from './policy'
 import { fetchRollup, spentTodayCents } from './rollup'
 import {
+  approveAsManager,
   claimNextTask,
   completeTask,
   failTask,
   finishTask,
   loadTeamSettings,
+  managerApprovalsPaused,
   type ClaimStage,
   type JsonObject,
 } from './tasks'
@@ -32,6 +34,8 @@ export interface TaskContext {
   supabase: ServiceClient
   setting:  TeamSetting
   now:      Date
+  /** True when the manager is on, so routine output may be approved by it instead of waiting for a person. */
+  managerOn?: boolean
 }
 
 /** What doing a task produced. */
@@ -102,7 +106,25 @@ async function settle(
     return (await finishTask(ctx.supabase, task, outcome.output)).ok ? 'nothing' : 'lost_claim'
   }
   const done = await completeTask(ctx.supabase, task, outcome.output, ctx.setting.autonomy)
-  return done.ok ? 'proposed' : 'lost_claim'
+  if (!done.ok) return 'lost_claim'
+  if (done.status === 'needs_approval') await approveRoutineOutput(ctx, task)
+  return 'proposed'
+}
+
+/**
+ * The manager approves routine output itself, so a person only ever sees what
+ * needs a person (an email draft). Never throws: the proposal is already saved
+ * and waiting, so if this fails it simply stays in the inbox and the manager's
+ * backlog sweep picks it up, instead of failing the work that succeeded.
+ */
+async function approveRoutineOutput(ctx: TaskContext, task: AgentTask): Promise<void> {
+  if (!ctx.managerOn || !managerMayApprove(task.task_type)) return
+  try {
+    if (await managerApprovalsPaused(ctx.supabase)) return
+    await approveAsManager(ctx.supabase, task, ctx.now)
+  } catch (err) {
+    reportError(err, { site: 'gtm.worker.managerApproval', level: 'warning', extra: { taskId: task.id, taskType: task.task_type } })
+  }
 }
 
 /** Takes one unit of work for `team`, if there is any and the team may run. */
@@ -129,7 +151,7 @@ export async function workOne(
   }
 
   try {
-    const result = await settle({ supabase, setting, now }, task, stage, handler)
+    const result = await settle({ supabase, setting, now, managerOn: isTeamRunnable(settings, 'manager') }, task, stage, handler)
     return { worked: true, stage, taskType: task.task_type, result }
   } catch (err) {
     reportError(err, { site: `gtm.worker.${team}`, extra: { taskId: task.id, taskType: task.task_type, stage } })

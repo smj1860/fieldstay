@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
-  budgetVerdict, centralDateKey, centralDayStart, childDepth, estimateCostCents, finishStatus, isTeamRunnable,
+  AUTO_APPROVAL_PAUSE_AT, MANAGER_APPROVED_TASK_TYPES, autoApprovalPaused, budgetVerdict, centralDateKey, centralDayStart,
+  childDepth, draftAllowance, draftCapVerdict, estimateCostCents, finishStatus, isTeamRunnable, managerMayApprove,
   type TeamSetting,
 } from '@/lib/gtm/policy'
 import { MAX_TASK_DEPTH, type SettingsTeam } from '@/lib/gtm/constants'
@@ -113,5 +114,58 @@ describe('the Central Time day the caps reset on', () => {
 
   it('gives the same key for every instant of one Central day', () => {
     expect(centralDateKey(new Date('2026-11-18T06:00:00Z'))).toBe(centralDateKey(new Date('2026-11-19T05:59:59Z')))
+  })
+})
+
+
+describe('what the manager may approve', () => {
+  it('covers the routine outputs and exactly those', () => {
+    expect([...MANAGER_APPROVED_TASK_TYPES].sort()).toEqual(['call_brief', 'enrich_account', 'queue_candidates', 'weekly_funnel_report'])
+    for (const type of MANAGER_APPROVED_TASK_TYPES) expect(managerMayApprove(type)).toBe(true)
+  })
+
+  // The founder's line: an email a person may send under their own name is the one thing a person still approves.
+  it('never includes an email draft', () => {
+    expect(managerMayApprove('draft_outreach')).toBe(false)
+    expect(managerMayApprove('anything_new')).toBe(false)
+  })
+})
+
+describe('autoApprovalPaused', () => {
+  it('pauses when enough of the manager\'s recent approvals then failed', () => {
+    expect(autoApprovalPaused(['failed', 'failed', 'failed'])).toBe(AUTO_APPROVAL_PAUSE_AT === 3)
+    expect(autoApprovalPaused(['failed', 'done', 'failed', 'done', 'failed'])).toBe(true)
+  })
+
+  it('does not pause on a couple of failures, or on work still in flight', () => {
+    expect(autoApprovalPaused(['failed', 'failed', 'done', 'done'])).toBe(false)
+    expect(autoApprovalPaused(['approved', 'approved', 'in_progress', 'failed', 'failed'])).toBe(false)
+    expect(autoApprovalPaused([])).toBe(false)
+  })
+
+  it('judges only the latest window, so old failures stop counting', () => {
+    const recentGood = Array.from({ length: 10 }, () => 'done')
+    expect(autoApprovalPaused([...recentGood, 'failed', 'failed', 'failed'])).toBe(false)
+  })
+})
+
+describe('the daily draft allowance', () => {
+  it('is ok under both ceilings', () => {
+    expect(draftCapVerdict({ createdToday: 5, waiting: 5 })).toBe('ok')
+  })
+
+  it('stops at the daily number the agents started', () => {
+    expect(draftCapVerdict({ createdToday: 6, waiting: 0 })).toBe('daily_cap')
+  })
+
+  it('stops while a full pile waits on a person, so a missed day does not become a backlog', () => {
+    expect(draftCapVerdict({ createdToday: 0, waiting: 6 })).toBe('pile_cap')
+  })
+
+  it('counts how many more are allowed, never below zero', () => {
+    expect(draftAllowance({ createdToday: 0, waiting: 0 })).toBe(6)
+    expect(draftAllowance({ createdToday: 4, waiting: 1 })).toBe(2)
+    expect(draftAllowance({ createdToday: 2, waiting: 5 })).toBe(1)
+    expect(draftAllowance({ createdToday: 9, waiting: 9 })).toBe(0)
   })
 })

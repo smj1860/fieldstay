@@ -104,6 +104,17 @@ export const APPROVAL_WAIT_WARN_HOURS = 48
 export const MAX_DAILY_TASK_CAP = 10_000
 export const MAX_DAILY_COST_CAP_CENTS = 100_000
 
+/** The Sales Ops task that writes an outreach email. The one thing a person still approves. */
+export const DRAFT_TASK_TYPE = 'draft_outreach'
+
+/**
+ * The most email drafts the agents may create in a Central Time day, and the most
+ * that may sit waiting on a person at once. Chosen by the founder (2026-12-02):
+ * every draft is something to READ, so the ceiling is what one person can review.
+ * A person asking for a draft by hand is not counted: they asked for it.
+ */
+export const DAILY_DRAFT_CAP = 6
+
 export function isWorkerTeam(value: unknown): value is WorkerTeam {
   return typeof value === 'string' && (WORKER_TEAMS as readonly string[]).includes(value)
 }

@@ -20,10 +20,10 @@ import {
 
 const NOW = new Date('2026-11-24T12:20:00Z')
 const quiet: InstructionFacts = {
-  failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0,
+  failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0, queuedReadyAccounts: 6, founderListReadyAccounts: 0, draftAllowance: 0,
 }
 const busy: InstructionFacts = {
-  failedByTeam: { lead_gen: 2, sales_ops: 1 }, rejectedDraftAccounts: 4, ownerrezNeedingContact: 31, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0,
+  failedByTeam: { lead_gen: 2, sales_ops: 1 }, rejectedDraftAccounts: 4, ownerrezNeedingContact: 31, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0, queuedReadyAccounts: 6, founderListReadyAccounts: 0, draftAllowance: 0,
 }
 const fire = (kind: (typeof ACTION_KINDS)[number], facts: InstructionFacts, lastRunAt: string | null = null) =>
   triggerFires(kind, { facts, now: NOW, lastRunAt, cadenceDays: 7 })
@@ -55,6 +55,33 @@ describe('condition triggers', () => {
     const trigger = TRIGGERS.requeue_failed
     expect(trigger.type === 'condition' && trigger.reason(busy)).toBe('3 tasks failed in the last 7 days')
     expect(trigger.type === 'condition' && trigger.reason({ ...quiet, failedByTeam: { lead_gen: 1 } })).toBe('1 task failed in the last 7 days')
+  })
+})
+
+describe('the daily draft loop', () => {
+  const ready = { ...quiet, queuedReadyAccounts: 9, founderListReadyAccounts: 3, draftAllowance: 4 }
+
+  it('drafts for queued accounts only while the daily limit allows more', () => {
+    expect(fire('draft_first_touch', ready)).toBe(true)
+    expect(fire('draft_first_touch', { ...ready, draftAllowance: 0 })).toBe(false)
+    expect(fire('draft_first_touch', { ...ready, queuedReadyAccounts: 0 })).toBe(false)
+  })
+
+  it('drafts for a person\'s own list on the same terms', () => {
+    expect(fire('draft_meeting_requests', ready)).toBe(true)
+    expect(fire('draft_meeting_requests', { ...ready, draftAllowance: 0 })).toBe(false)
+    expect(fire('draft_meeting_requests', { ...ready, founderListReadyAccounts: 0 })).toBe(false)
+  })
+
+  it('refills the queue only when the runway is short, and not twice in two days', () => {
+    expect(fire('propose_queue_candidates', { ...quiet, queuedReadyAccounts: 2 })).toBe(true)
+    expect(fire('propose_queue_candidates', { ...quiet, queuedReadyAccounts: 6 })).toBe(false)
+    expect(fire('propose_queue_candidates', { ...quiet, queuedReadyAccounts: 2 }, '2026-11-23T12:00:00Z')).toBe(false)
+  })
+
+  it('never drafts more than once a day, however true the condition stays', () => {
+    expect(fire('draft_first_touch', ready, '2026-11-23T20:00:00Z')).toBe(false)   // 16h ago, gap is 20h
+    expect(fire('draft_first_touch', ready, '2026-11-23T10:00:00Z')).toBe(true)
   })
 })
 

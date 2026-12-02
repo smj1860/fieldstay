@@ -1,4 +1,4 @@
-import { MAX_TASK_DEPTH, type SettingsTeam, type AutonomyLevel } from './constants'
+import { DAILY_DRAFT_CAP, MAX_TASK_DEPTH, type SettingsTeam, type AutonomyLevel } from './constants'
 
 /**
  * The rules the GTM agents run under, as pure functions.
@@ -79,6 +79,78 @@ export function budgetVerdict(input: {
   if (input.spentCents >= input.costCapCents) return 'cost_cap'
   if (input.tasksToday >= input.taskCap) return 'task_cap'
   return 'ok'
+}
+
+// ── the manager approves routine worker output ──────────────────────────────
+
+/**
+ * The task types the MANAGER approves on a person's behalf (founder's decision,
+ * 2026-12-02: the only thing a person approves is an email draft).
+ *
+ * Every one of these is low risk for a stated reason:
+ *   enrich_account        saves a public contact detail found on the prospect's own
+ *                         site, into an EMPTY field only, and the applier re-checks
+ *                         the live row
+ *   queue_candidates      moves accounts to 'queued' and nothing else, under its own
+ *                         stage precondition; queueing sends nothing
+ *   weekly_funnel_report  numbers only; approving it just queues work that is
+ *                         itself capped and, where it matters, still approved
+ *   call_brief            a prepared brief a person reads before phoning; nothing
+ *                         acts on it
+ *
+ * draft_outreach is deliberately NOT here and a guardrail test holds it out: an
+ * email that a person may send under their own name is the one output a person
+ * keeps judging until they say otherwise.
+ */
+export const MANAGER_APPROVED_TASK_TYPES: readonly string[] = [
+  'enrich_account', 'queue_candidates', 'weekly_funnel_report', 'call_brief',
+]
+
+export function managerMayApprove(taskType: string): boolean {
+  return MANAGER_APPROVED_TASK_TYPES.includes(taskType)
+}
+
+/** Written on the task so a person can always tell a manager approval from their own. */
+export const MANAGER_APPROVAL_NOTE = 'Approved by the manager (routine output, no person needed).'
+
+/** How many of the manager's own approvals are looked at when deciding whether to pause. */
+export const AUTO_APPROVAL_WINDOW = 10
+/** This many failures among them pauses the manager's approving until a person looks. */
+export const AUTO_APPROVAL_PAUSE_AT = 3
+
+/**
+ * Whether the manager should stop approving. Judged on what happened AFTER it
+ * approved: of its last few approvals, how many then failed. A manager that keeps
+ * approving things that break is the case this stops. Outcomes are the final
+ * statuses of recent manager-approved tasks (newest first); one still running
+ * counts for nothing either way.
+ */
+export function autoApprovalPaused(recentOutcomes: readonly string[]): boolean {
+  const settled = recentOutcomes.filter((s) => s === 'done' || s === 'failed').slice(0, AUTO_APPROVAL_WINDOW)
+  return settled.filter((s) => s === 'failed').length >= AUTO_APPROVAL_PAUSE_AT
+}
+
+// ── the daily draft allowance ───────────────────────────────────────────────
+
+export type DraftCapVerdict = 'ok' | 'daily_cap' | 'pile_cap'
+
+/**
+ * Whether one more draft may be created. Two ceilings, both DAILY_DRAFT_CAP: how
+ * many the agents started today, and how many already wait on a person (waiting
+ * for approval, or approved and not yet sent). The second is what stops a day or
+ * two of not reading from becoming a pile.
+ */
+export function draftCapVerdict(input: { createdToday: number; waiting: number; cap?: number }): DraftCapVerdict {
+  const cap = input.cap ?? DAILY_DRAFT_CAP
+  if (input.createdToday >= cap) return 'daily_cap'
+  if (input.waiting >= cap) return 'pile_cap'
+  return 'ok'
+}
+
+/** How many more drafts could be created right now, never negative. */
+export function draftAllowance(input: { createdToday: number; waiting: number; cap?: number }): number {
+  const cap = input.cap ?? DAILY_DRAFT_CAP
+  return Math.max(0, Math.min(cap - input.createdToday, cap - input.waiting))
 }
 
 // ── cost ────────────────────────────────────────────────────────────────────

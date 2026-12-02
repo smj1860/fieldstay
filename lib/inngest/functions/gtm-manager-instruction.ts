@@ -4,7 +4,7 @@ import { createServiceClient } from '@/lib/supabase/server'
 import { reportError }         from '@/lib/observability/report-error'
 import { unwrapCount } from '@/lib/supabase/unwrap'
 import { centralDateKey, centralDayStart, isTeamRunnable, settingFor } from '@/lib/gtm/policy'
-import { loadTeamSettings, recordUsage } from '@/lib/gtm/tasks'
+import { approveRoutineBacklog, loadTeamSettings, managerApprovalsPaused, recordUsage } from '@/lib/gtm/tasks'
 import { fetchRollup, spentTodayCents } from '@/lib/gtm/rollup'
 import { mayNarrate }          from '@/lib/gtm/manager/brief'
 import { applyAction, outcomesJson } from '@/lib/gtm/manager/apply'
@@ -13,6 +13,7 @@ import { loadInstructionFacts } from '@/lib/gtm/manager/facts'
 import { loadLearningContext, type LearningContext } from '@/lib/gtm/manager/history'
 import { MANAGER_DAILY_ACTION_CAP, TRIGGERS, triggerFires } from '@/lib/gtm/manager/triggers'
 import {
+  ACTION_KINDS,
   MAX_UNMET,
   type InstructionFacts,
   cadenceDaysFor,
@@ -51,6 +52,7 @@ const UNCLEAR_REPLY = 'I could not turn that into an action. Nothing was done. T
 
 const NO_FACTS: InstructionFacts = {
   failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0,
+  queuedReadyAccounts: 0, founderListReadyAccounts: 0, draftAllowance: 0,
 }
 
 interface Loaded {
@@ -217,8 +219,26 @@ export async function planStanding(): Promise<StandingPlan> {
   if (remaining <= 0) return { skip: 'daily_cap', due: [], ...base }
 
   const context = await loadLearningContext(supabase)
-  const due = (await dueKinds(supabase, context, now)).slice(0, remaining)
+  // Catalog order, so a person's own list is drafted for before the general queue: they share the daily draft limit.
+  const order = (kind: ActionKind) => ACTION_KINDS.indexOf(kind)
+  const due = (await dueKinds(supabase, context, now)).sort((a, b) => order(a.kind) - order(b.kind)).slice(0, remaining)
   return { skip: due.length === 0 ? 'none_due' : null, due, ...base }
+}
+
+/**
+ * Approves routine worker output that is still waiting (the manager's approval,
+ * which a person delegated: only email drafts are left for a person). Runs before
+ * anything else each morning so the inbox holds drafts and nothing else, and does
+ * nothing while the manager is off or has paused itself after approving things
+ * that then failed.
+ */
+export async function approveRoutine(): Promise<{ approved: number; skip: 'manager_off' | 'paused' | null }> {
+  const supabase = createServiceClient({ system: 'inngest:gtm-manager-instruction.approve-routine' })
+  const settings = await loadTeamSettings(supabase)
+  if (!isTeamRunnable(settings, 'manager')) return { approved: 0, skip: 'manager_off' }
+  if (await managerApprovalsPaused(supabase)) return { approved: 0, skip: 'paused' }
+  const { approved } = await approveRoutineBacklog(supabase)
+  return { approved, skip: null }
 }
 
 export async function runStanding(kind: ActionKind, plan: StandingPlan): Promise<{ recorded: boolean }> {
@@ -259,10 +279,11 @@ export const gtmManagerStanding = inngest.createFunction(
   // Half an hour after the morning brief, so the person has had the chance to read it first.
   { cron: '30 12 * * *' },  // 7:30am CT (UTC-5)
   async ({ step }) => {
+    const routine = await step.run('approve-routine', approveRoutine)
     const plan = await step.run('plan', planStanding)
     for (const due of plan.due) {
       await step.run(`run-${due.kind}`, () => runStanding(due.kind, plan))
     }
-    return { skip: plan.skip, ran: plan.due.map((d) => d.kind) }
+    return { skip: plan.skip, ran: plan.due.map((d) => d.kind), approvedRoutine: routine.approved }
   },
 )

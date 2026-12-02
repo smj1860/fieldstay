@@ -3,8 +3,8 @@ import { unwrapList } from '@/lib/supabase/unwrap'
 import type { createServiceClient } from '@/lib/supabase/server'
 import type { Json } from '@/types/database.generated'
 import { OPEN_TASK_STATUSES, isWorkerTeam, type TaskOrigin, type WorkerTeam } from '../constants'
-import { centralDateKey, isTeamRunnable } from '../policy'
-import { enqueueTask, loadTeamSettings, type EnqueueResult } from '../tasks'
+import { centralDateKey, draftAllowance, isTeamRunnable } from '../policy'
+import { enqueueTask, loadTeamSettings, readDraftCounts, type EnqueueResult } from '../tasks'
 import { QUEUE_TASK_TYPE } from '../teams/lead-gen-queue'
 import { REV_OPS_TASK_TYPES } from '../teams/rev-ops'
 import { DRAFTABLE_STAGES } from '../teams/sales-ops-eligibility'
@@ -65,6 +65,7 @@ const REFUSALS: Record<Exclude<EnqueueResult, { ok: true }>['reason'], string> =
   too_deep:  'That would be too many handoffs deep, so nothing was queued.',
   task_cap:  'That team has reached its task limit for today, so nothing was queued.',
   cost_cap:  'That team has reached its spend limit for today, so nothing was queued.',
+  draft_cap: 'Today\'s draft limit is reached, or there are already that many drafts waiting for you, so no more were started.',
   duplicate: 'That was already queued today, so nothing new was added.',
 }
 
@@ -304,6 +305,69 @@ async function draftMeetingRequests(supabase: ServiceClient, ctx: ApplyContext, 
   }
 }
 
+/** Accounts a first email is drafted for, best first: OwnerRez accounts lead, as the founder asked. */
+async function loadFirstTouchPool(supabase: ServiceClient): Promise<string[]> {
+  const read = (ownerrezOnly: boolean) => {
+    let query = supabase.from('prospect_accounts').select('id')
+      .eq('status', 'queued')
+      .not('email', 'is', null)
+      .neq('email_status', 'bounced')
+      .order('score_a', { ascending: false, nullsFirst: false })
+      .order('id', { ascending: true })
+      .limit(CANDIDATE_POOL)
+    if (ownerrezOnly) query = query.ilike('pms', 'OwnerRez')
+    return query
+  }
+  const [ownerrez, everyone] = await Promise.all([read(true), read(false)])
+  const first = unwrapList<{ id: string }>(await ownerrez, { site: `${SITE}.firstTouch.ownerrez` })
+  const rest = unwrapList<{ id: string }>(await everyone, { site: `${SITE}.firstTouch.all` })
+  return [...new Set([...first, ...rest].map((p) => p.id))]
+}
+
+async function draftFirstTouch(supabase: ServiceClient, ctx: ApplyContext): Promise<ActionOutcome> {
+  const kind = 'draft_first_touch' as const
+  const allowance = draftAllowance(await readDraftCounts(supabase, ctx.now))
+  if (allowance === 0) {
+    return { kind, ok: true, summary: 'Today\'s draft limit is reached, or you already have that many drafts waiting, so none were started.' }
+  }
+
+  const pool = await loadFirstTouchPool(supabase)
+  if (pool.length === 0) return { kind, ok: true, summary: 'No queued accounts with a working email are waiting for a first email.' }
+
+  // An account with a draft already open, or one drafted for lately, does not get another.
+  const since = new Date(ctx.now.getTime() - ENRICH_RECHECK_DAYS * DAY_MS).toISOString()
+  const askedRes = await supabase.from('agent_tasks').select('prospect_id')
+    .eq('team', 'sales_ops').eq('task_type', 'draft_outreach')
+    .in('prospect_id', pool)
+    .or(`status.in.(${OPEN_TASK_STATUSES.join(',')}),created_at.gte.${since}`)
+    .limit(pool.length)
+  const asked = new Set(unwrapList<{ prospect_id: string | null }>(askedRes, { site: `${SITE}.firstTouch.asked` }).map((r) => r.prospect_id))
+
+  const chosen = pool.filter((id) => !asked.has(id)).slice(0, allowance)
+  if (chosen.length === 0) return { kind, ok: true, summary: 'Every queued account already has a draft, or had one drafted recently.' }
+
+  const period = Math.floor(ctx.now.getTime() / (ENRICH_RECHECK_DAYS * DAY_MS))
+  const results: EnqueueResult[] = []
+  for (const prospectId of chosen) {
+    results.push(await enqueueTask(supabase, {
+      team:             'sales_ops',
+      taskType:         'draft_outreach',
+      origin:           ctx.origin,
+      prospectId,
+      priority:         58,
+      requiresApproval: true,
+      dedupeKey:        `sales_ops:draft_outreach:${prospectId}:first:${period}`,
+      now:              ctx.now,
+    }))
+  }
+  const tally = tallyResults(results)
+  if (tally.queued === 0 && tally.firstRefusal) return { kind, ok: false, summary: tally.firstRefusal }
+  return {
+    kind, ok: true,
+    summary: `Asked Sales Ops to draft a first email for ${plural(tally.queued, 'queued account', 'queued accounts')}. You review each draft and send it yourself.`,
+  }
+}
+
 export async function applyAction(supabase: ServiceClient, action: ProposedAction, ctx: ApplyContext): Promise<ActionOutcome> {
   switch (action.kind) {
     case 'run_funnel_report':         return runReport(supabase, ctx)
@@ -312,6 +376,7 @@ export async function applyAction(supabase: ServiceClient, action: ProposedActio
     case 'redraft_rejected':          return redraftRejected(supabase, ctx, action.params)
     case 'enrich_ownerrez':           return enrichOwnerrez(supabase, ctx, action.params)
     case 'draft_meeting_requests':    return draftMeetingRequests(supabase, ctx, action.params)
+    case 'draft_first_touch':         return draftFirstTouch(supabase, ctx)
   }
 }
 

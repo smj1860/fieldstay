@@ -279,6 +279,9 @@ describe('renderFacts', () => {
       waitingForApproval: 2,
       openLeadGenTasks: 4,
       openSalesOpsTasks: 1,
+      queuedReadyAccounts: 7,
+      founderListReadyAccounts: 2,
+      draftAllowance: 4,
     })
     // A team with no failures is left off the failed line.
     expect(text).toContain('Failed tasks in the last 7 days: Lead Gen 3\n')
@@ -289,7 +292,7 @@ describe('renderFacts', () => {
   })
 
   it('says "none" rather than leaving the failures line blank', () => {
-    expect(renderFacts({ failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0 }))
+    expect(renderFacts({ failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0, queuedReadyAccounts: 0, founderListReadyAccounts: 0, draftAllowance: 0 }))
       .toContain('Failed tasks in the last 7 days: none')
   })
 })

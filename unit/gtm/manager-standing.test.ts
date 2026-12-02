@@ -41,7 +41,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2026-11-23T12:30:00Z'))
 })
 
-const quietFacts = { failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0 }
+const quietFacts = { failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0, queuedReadyAccounts: 6, founderListReadyAccounts: 0, draftAllowance: 0 }
 const failingFacts = { ...quietFacts, failedByTeam: { lead_gen: 2 } }
 const granted = (kind: string, last: string | null = null) => ({ data: [{ action_kind: kind, standing: true, last_standing_run_at: last }], error: null })
 
@@ -77,14 +77,14 @@ describe('planStanding', () => {
   })
 
   it('stops at the daily ceiling on its own initiative', async () => {
-    plannedWorld({ today: 6, history: weekly, playbook: granted('run_funnel_report') })
+    plannedWorld({ today: 8, history: weekly, playbook: granted('run_funnel_report') })
     expect(await planStanding()).toMatchObject({ skip: 'daily_cap', due: [] })
   })
 
   it('runs only as many as the ceiling has room for', async () => {
     state.facts.mockResolvedValue(failingFacts)
     plannedWorld({
-      today: 5,
+      today: 7,
       history: weekly,
       playbook: { data: [
         { action_kind: 'run_funnel_report', standing: true, last_standing_run_at: null },

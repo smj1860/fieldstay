@@ -1,3 +1,4 @@
+import { DAILY_DRAFT_CAP } from '../constants'
 import {
   ACTION_KINDS,
   ACTION_CATALOG,
@@ -71,12 +72,29 @@ export const TRIGGERS: Record<ActionKind, Trigger> = {
     reason:   (f) => `${f.ownerrezNeedingContact} OwnerRez ${f.ownerrezNeedingContact === 1 ? 'account has' : 'accounts have'} no email yet`,
     describe: 'when OwnerRez accounts have no email and Lead Gen has fewer than 10 open tasks, at most every 2 days',
   },
-  // These two already have a weekly owner in the Rev Ops cron, so the morning plan does not propose them:
-  // a person can still hand them to the manager, and then they repeat on the rhythm the person showed.
+  // The weekly report has a weekly owner in the Rev Ops cron: handed to the manager it repeats on the rhythm a person showed.
   run_funnel_report:        { type: 'schedule' },
-  propose_queue_candidates: { type: 'schedule' },
-  // A person's own list is the trigger, so the plan never proposes this one unprompted; handed over, it repeats on their rhythm.
-  draft_meeting_requests:   { type: 'schedule' },
+  // The runway: keep a couple of days of queued, ready accounts so there is always something to draft for.
+  // Lead Gen's own rule (nothing while 10 are queued) stops it overfilling.
+  propose_queue_candidates: {
+    type: 'condition', minGapHours: 48,
+    test:     (f) => f.queuedReadyAccounts < DAILY_DRAFT_CAP,
+    reason:   (f) => `only ${f.queuedReadyAccounts} ${f.queuedReadyAccounts === 1 ? 'account is' : 'accounts are'} queued and ready for a first email`,
+    describe: `when fewer than ${DAILY_DRAFT_CAP} queued accounts are ready for a first email, at most every 2 days`,
+  },
+  // A person's own list comes first: they chose those accounts. The daily draft limit is the ceiling, enforced where tasks are created.
+  draft_meeting_requests: {
+    type: 'condition', minGapHours: 20,
+    test:     (f) => f.founderListReadyAccounts > 0 && f.draftAllowance > 0,
+    reason:   (f) => `${f.founderListReadyAccounts} ${f.founderListReadyAccounts === 1 ? 'account' : 'accounts'} from your lists ${f.founderListReadyAccounts === 1 ? 'has' : 'have'} an email and no email sent`,
+    describe: 'when accounts from your lists have an email and no email sent and today\'s draft limit allows more, at most once a day',
+  },
+  draft_first_touch: {
+    type: 'condition', minGapHours: 20,
+    test:     (f) => f.queuedReadyAccounts > 0 && f.draftAllowance > 0,
+    reason:   (f) => `${f.queuedReadyAccounts} ${f.queuedReadyAccounts === 1 ? 'account is' : 'accounts are'} queued and ready, and ${f.draftAllowance} more ${f.draftAllowance === 1 ? 'draft is' : 'drafts are'} allowed today`,
+    describe: 'when accounts are queued and ready and today\'s draft limit allows more, at most once a day',
+  },
 }
 
 /** The sentence the playbook shows for how a type comes due. */
@@ -164,4 +182,4 @@ export function buildPlan(input: PlanInput): Plan {
 }
 
 /** The most standing runs the manager makes in one Central day, across every type. A ceiling on its own initiative. */
-export const MANAGER_DAILY_ACTION_CAP = 6
+export const MANAGER_DAILY_ACTION_CAP = 8

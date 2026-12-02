@@ -5,7 +5,10 @@ vi.mock('@/lib/observability/report-error', () => ({ reportError: vi.fn() }))
 
 import { inngest } from '@/lib/inngest/client'
 import { reportError } from '@/lib/observability/report-error'
-import { checkBudget, claimNextTask, completeTask, enqueueTask, failTask, recordUsage } from '@/lib/gtm/tasks'
+import {
+  approveAsManager, approveRoutineBacklog, checkBudget, claimNextTask, completeTask, enqueueTask, failTask,
+  managerApprovalsPaused, recordUsage,
+} from '@/lib/gtm/tasks'
 import { fakeSupabase } from './fake-supabase'
 
 const NOW = new Date('2026-11-18T20:00:00Z')
@@ -236,5 +239,113 @@ describe('recordUsage', () => {
   it('throws on any other failure rather than silently under-counting', async () => {
     const { client } = fakeSupabase({ 'agent_usage:insert': [{ error: { code: '42501', message: 'denied' } }] })
     await expect(recordUsage(client, usage)).rejects.toMatchObject({ code: '42501' })
+  })
+})
+
+
+describe('enqueueTask: the daily draft limit', () => {
+  const draft = { team: 'sales_ops', taskType: 'draft_outreach', origin: 'manager', now: NOW } as const
+  const ON = [setting('global', true), setting('sales_ops', true)]
+
+  // Selects in order: tasks today (budget), drafts created today, drafts waiting.
+  function world(counts: number[]) {
+    return fakeSupabase({
+      'gtm_team_settings:select': [{ data: ON, error: null }],
+      'agent_tasks:select':       counts.map((count) => ({ count, error: null })),
+      'agent_tasks:insert':       [{ data: { id: 'task-1' }, error: null }],
+    }, [ZERO_SPEND])
+  }
+
+  it('refuses another draft once the agents have started the daily limit', async () => {
+    const { client, calls } = world([0, 6, 0])
+    expect(await enqueueTask(client, draft)).toEqual({ ok: false, reason: 'draft_cap' })
+    expect(calls.some((c) => c.op === 'insert')).toBe(false)
+  })
+
+  it('refuses another draft while a person already has the limit waiting', async () => {
+    const { client } = world([0, 0, 6])
+    expect(await enqueueTask(client, draft)).toEqual({ ok: false, reason: 'draft_cap' })
+  })
+
+  it('queues a draft under both ceilings', async () => {
+    const { client } = world([0, 5, 5])
+    expect(await enqueueTask(client, draft)).toEqual({ ok: true, id: 'task-1' })
+  })
+
+  it('does not count a draft a person asked for by hand', async () => {
+    const { client, calls } = world([0, 6, 6])
+    expect(await enqueueTask(client, { ...draft, origin: 'human' })).toEqual({ ok: true, id: 'task-1' })
+    // only the budget read: the draft counts were never looked at
+    expect(calls.filter((c) => c.table === 'agent_tasks' && c.op === 'select')).toHaveLength(1)
+  })
+
+  it('leaves every other task type alone', async () => {
+    const { client, calls } = world([0, 6, 6])
+    expect(await enqueueTask(client, { ...draft, team: 'sales_ops', taskType: 'call_brief' })).toEqual({ ok: true, id: 'task-1' })
+    expect(calls.filter((c) => c.table === 'agent_tasks' && c.op === 'select')).toHaveLength(1)
+  })
+})
+
+describe('the manager approves routine output', () => {
+  it('approves a routine task, recording the manager and not a person, and wakes the team', async () => {
+    const { client, calls } = fakeSupabase({ 'agent_tasks:update': [{ data: { id: 't1' }, error: null }] })
+    const out = await approveAsManager(client, { id: 't1', team: 'lead_gen', task_type: 'enrich_account' }, NOW)
+    expect(out).toEqual({ approved: true })
+    const update = calls.find((c) => c.op === 'update')!
+    expect(update.payload).toMatchObject({
+      status: 'approved', decided_by: null, decided_at: NOW.toISOString(),
+      decision_note: 'Approved by the manager (routine output, no person needed).',
+    })
+    // the guard is the UPDATE's own precondition, so a person who decided first is not overwritten
+    expect(update.filters).toContainEqual(['eq', ['status', 'needs_approval']])
+    expect(inngest.send).toHaveBeenCalledWith({
+      name: 'gtm/task.approved',
+      data: { task_id: 't1', team: 'lead_gen', task_type: 'enrich_account', decided_by: 'manager' },
+    })
+  })
+
+  it('never approves an email draft, and writes nothing when asked to', async () => {
+    const { client, calls } = fakeSupabase({})
+    expect(await approveAsManager(client, { id: 't1', team: 'sales_ops', task_type: 'draft_outreach' }, NOW)).toEqual({ approved: false })
+    expect(calls).toHaveLength(0)
+    expect(inngest.send).not.toHaveBeenCalled()
+  })
+
+  it('leaves a task a person already decided, and does not announce it', async () => {
+    const { client } = fakeSupabase({ 'agent_tasks:update': [{ data: null, error: null }] })
+    expect(await approveAsManager(client, { id: 't1', team: 'lead_gen', task_type: 'enrich_account' }, NOW)).toEqual({ approved: false })
+    expect(inngest.send).not.toHaveBeenCalled()
+  })
+
+  it('throws, and reports, when the write fails', async () => {
+    const { client } = fakeSupabase({ 'agent_tasks:update': [{ error: { message: 'boom' } }] })
+    await expect(approveAsManager(client, { id: 't1', team: 'lead_gen', task_type: 'call_brief' }, NOW)).rejects.toBeDefined()
+    expect(reportError).toHaveBeenCalled()
+  })
+
+  it('clears routine output that was already waiting, by type, and only what still waits', async () => {
+    const { client, calls } = fakeSupabase({
+      'agent_tasks:select': [{ data: [{ id: 'a', team: 'lead_gen', task_type: 'enrich_account' }, { id: 'b', team: 'rev_ops', task_type: 'weekly_funnel_report' }], error: null }],
+      'agent_tasks:update': [{ data: [{ id: 'a' }, { id: 'b' }], error: null }],
+    })
+    expect(await approveRoutineBacklog(client, NOW)).toEqual({ approved: 2 })
+    const read = calls.find((c) => c.op === 'select')!
+    expect(read.filters).toContainEqual(['in', ['task_type', ['enrich_account', 'queue_candidates', 'weekly_funnel_report', 'call_brief']]])
+    const update = calls.find((c) => c.op === 'update')!
+    expect(update.filters).toContainEqual(['in', ['id', ['a', 'b']]])
+    expect(update.filters).toContainEqual(['eq', ['status', 'needs_approval']])
+  })
+
+  it('does nothing when no routine output is waiting', async () => {
+    const { client, calls } = fakeSupabase({ 'agent_tasks:select': [{ data: [], error: null }] })
+    expect(await approveRoutineBacklog(client, NOW)).toEqual({ approved: 0 })
+    expect(calls.some((c) => c.op === 'update')).toBe(false)
+  })
+
+  it('pauses once three of its recent approvals have failed', async () => {
+    const failing = fakeSupabase({ 'agent_tasks:select': [{ data: [{ status: 'failed' }, { status: 'done' }, { status: 'failed' }, { status: 'failed' }], error: null }] })
+    expect(await managerApprovalsPaused(failing.client)).toBe(true)
+    const healthy = fakeSupabase({ 'agent_tasks:select': [{ data: [{ status: 'done' }, { status: 'failed' }, { status: 'done' }], error: null }] })
+    expect(await managerApprovalsPaused(healthy.client)).toBe(false)
   })
 })
