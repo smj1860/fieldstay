@@ -6,8 +6,9 @@ vi.mock('@/lib/observability/report-error', () => ({ reportError: vi.fn() }))
 const mocks = vi.hoisted(() => ({
   enqueueTask:      vi.fn(),
   loadTeamSettings: vi.fn(),
+  readDraftCounts:  vi.fn(),
 }))
-vi.mock('@/lib/gtm/tasks', () => ({ enqueueTask: mocks.enqueueTask, loadTeamSettings: mocks.loadTeamSettings }))
+vi.mock('@/lib/gtm/tasks', () => ({ enqueueTask: mocks.enqueueTask, loadTeamSettings: mocks.loadTeamSettings, readDraftCounts: mocks.readDraftCounts }))
 
 import { applyAction, MAX_REQUEUE_PER_RUN } from '@/lib/gtm/manager/apply'
 import { fakeSupabase } from './fake-supabase'
@@ -265,5 +266,78 @@ describe('draft_meeting_requests', () => {
     })
     await applyAction(fake.client, action(), ctx)
     expect(mocks.enqueueTask).toHaveBeenCalledTimes(5)
+  })
+})
+
+
+describe('draft_first_touch', () => {
+  const action = { kind: 'draft_first_touch' as const, params: {}, summary: '' }
+  const queuedOk = () => mocks.enqueueTask.mockResolvedValue({ ok: true, id: 't' })
+  const pool = (ids: string[]) => ({ data: ids.map((id) => ({ id })), error: null })
+
+  it('starts no drafts when today\'s limit is used up, and reads no accounts', async () => {
+    mocks.readDraftCounts.mockResolvedValue({ createdToday: 6, waiting: 0 })
+    const fake = fakeSupabase({})
+    const out = await applyAction(fake.client, action, ctx)
+    expect(out).toMatchObject({ ok: true })
+    expect(out.summary).toContain('limit')
+    expect(mocks.enqueueTask).not.toHaveBeenCalled()
+    expect(fake.calls).toHaveLength(0)
+  })
+
+  it('starts no drafts while a person already has a full pile waiting', async () => {
+    mocks.readDraftCounts.mockResolvedValue({ createdToday: 0, waiting: 6 })
+    await applyAction(fakeSupabase({}).client, action, ctx)
+    expect(mocks.enqueueTask).not.toHaveBeenCalled()
+  })
+
+  it('drafts for queued accounts, OwnerRez first, as many as the allowance leaves room for', async () => {
+    queuedOk()
+    mocks.readDraftCounts.mockResolvedValue({ createdToday: 4, waiting: 1 })   // allowance is min(6-4, 6-1) = 2
+    const fake = fakeSupabase({
+      // the OwnerRez read, then the all-accounts read
+      'prospect_accounts:select': [pool(['o1', 'o2']), pool(['o1', 'o2', 'x1'])],
+      'agent_tasks:select':       [{ data: [], error: null }],
+    })
+    const out = await applyAction(fake.client, action, ctx)
+    expect(out.summary).toContain('2 queued accounts')
+    expect(mocks.enqueueTask.mock.calls.map((c) => c[1])).toEqual([
+      expect.objectContaining({ team: 'sales_ops', taskType: 'draft_outreach', origin: 'manager', requiresApproval: true, prospectId: 'o1' }),
+      expect.objectContaining({ prospectId: 'o2' }),
+    ])
+    expect(String(mocks.enqueueTask.mock.calls[0][1].dedupeKey)).toMatch(/^sales_ops:draft_outreach:o1:first:\d+$/)
+  })
+
+  it('reads only queued accounts, and never writes a prospect', async () => {
+    mocks.readDraftCounts.mockResolvedValue({ createdToday: 0, waiting: 0 })
+    const fake = fakeSupabase({ 'prospect_accounts:select': [pool([])] })
+    await applyAction(fake.client, action, ctx)
+    const reads = fake.calls.filter((c) => c.table === 'prospect_accounts')
+    expect(reads.length).toBeGreaterThan(0)
+    for (const read of reads) expect(read.filters).toContainEqual(['eq', ['status', 'queued']])
+    expect(fake.calls.some((c) => c.table === 'prospect_accounts' && c.op !== 'select')).toBe(false)
+  })
+
+  it('skips an account with a draft open or drafted for lately, and says so when none is left', async () => {
+    mocks.readDraftCounts.mockResolvedValue({ createdToday: 0, waiting: 0 })
+    const fake = fakeSupabase({
+      'prospect_accounts:select': [pool(['o1']), pool(['o1'])],
+      'agent_tasks:select':       [{ data: [{ prospect_id: 'o1' }], error: null }],
+    })
+    const out = await applyAction(fake.client, action, ctx)
+    expect(out.summary).toContain('already has a draft')
+    expect(mocks.enqueueTask).not.toHaveBeenCalled()
+  })
+
+  it('reports the draft limit as the reason when the queue itself refuses', async () => {
+    mocks.enqueueTask.mockResolvedValue({ ok: false, reason: 'draft_cap' })
+    mocks.readDraftCounts.mockResolvedValue({ createdToday: 0, waiting: 0 })
+    const fake = fakeSupabase({
+      'prospect_accounts:select': [pool(['o1']), pool(['o1'])],
+      'agent_tasks:select':       [{ data: [], error: null }],
+    })
+    const out = await applyAction(fake.client, action, ctx)
+    expect(out.ok).toBe(false)
+    expect(out.summary).toContain('draft limit')
   })
 })

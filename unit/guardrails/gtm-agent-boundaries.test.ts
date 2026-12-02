@@ -172,6 +172,35 @@ function planWriterViolations(code: string): string[] {
   return problems
 }
 
+/**
+ * The manager approves routine worker output on a person's behalf (founder's
+ * decision, 2026-12-02), and that is a delegation with a line in it: an email
+ * draft is the one output a person keeps approving. Three things hold the line.
+ * Only lib/gtm/tasks.ts may write an approved status on a task (so every approval
+ * goes through one function, with one guard and one note); the list of types it
+ * may approve is a single constant; and that constant never names the draft type.
+ */
+const TASK_APPROVAL_WRITER = 'lib/gtm/tasks.ts'
+const APPROVED_STATUS = /status\s*:\s*['"]approved['"]/
+
+function taskApprovalViolations(files: readonly Source[]): string[] {
+  return files.filter((f) => APPROVED_STATUS.test(f.code) && f.path !== TASK_APPROVAL_WRITER).map((f) => f.path)
+}
+
+function managerApprovalWriterViolations(code: string): string[] {
+  const problems: string[] = []
+  // Both the single approval and the backlog sweep must take their types from the constant, not a literal list.
+  if ((code.match(/MANAGER_APPROVED_TASK_TYPES/g) ?? []).length < 2) problems.push('does not restrict what it approves to the allowed types')
+  if (!/\.eq\(\s*['"]status['"]\s*,\s*['"]needs_approval['"]\s*\)/.test(code)) problems.push('does not guard its write with the status it expects')
+  return problems
+}
+
+function managerApprovedTypesViolations(policyCode: string): string[] {
+  const list = /MANAGER_APPROVED_TASK_TYPES[^=]*=\s*\[([^\]]*)\]/.exec(policyCode)?.[1]
+  if (list === undefined) return ['the allowed-type list could not be found']
+  return /draft_outreach|DRAFT_TASK_TYPE/.test(list) ? ['allows the manager to approve an email draft'] : []
+}
+
 const STANDING_GRANT = /\bstanding\s*:\s*true\b/
 
 function standingGrantViolations(files: readonly Source[]): string[] {
@@ -256,6 +285,16 @@ describe('guardrail: GTM agent boundaries', () => {
     const planner = sources.find((x) => x.path === 'lib/inngest/functions/gtm-manager-plan.ts')
     expect(planner, 'lib/inngest/functions/gtm-manager-plan.ts should be scanned').toBeDefined()
     expect(planWriterViolations(planner!.code)).toEqual([])
+  })
+
+  it('only tasks.ts approves a task on a person\'s behalf, and never an email draft', () => {
+    expect(taskApprovalViolations(sources), 'Route every manager approval through approveAsManager() or approveRoutineBacklog().').toEqual([])
+    const tasks = sources.find((x) => x.path === TASK_APPROVAL_WRITER)
+    expect(tasks, 'lib/gtm/tasks.ts should be scanned').toBeDefined()
+    expect(managerApprovalWriterViolations(tasks!.code)).toEqual([])
+    const policy = sources.find((x) => x.path === 'lib/gtm/policy.ts')
+    expect(policy, 'lib/gtm/policy.ts should be scanned').toBeDefined()
+    expect(managerApprovedTypesViolations(policy!.code), 'An email a person may send under their own name stays a person\'s approval.').toEqual([])
   })
 
   it('no agent code grants a standing permission: only a person\'s click does', () => {
@@ -374,6 +413,22 @@ describe('guardrail: GTM agent boundaries', () => {
       expect(planWriterViolations(`${good}; await applyAction(s, a, c)`)).toContain('carries work out itself instead of proposing it')
       expect(planWriterViolations(`${good}; await enqueueTask(s, {})`)).toContain('carries work out itself instead of proposing it')
       expect(planWriterViolations(`insert({ status: 'proposed' })`)).toContain('does not mark its rows as the manager\'s')
+    })
+
+    it('the manager approval rules', () => {
+      expect(taskApprovalViolations([{ path: 'lib/gtm/tasks.ts', code: `update({ status: 'approved' })` }])).toEqual([])
+      expect(taskApprovalViolations([{ path: 'lib/gtm/worker.ts', code: `update({ status: 'approved' })` }])).toEqual(['lib/gtm/worker.ts'])
+      expect(taskApprovalViolations([{ path: 'lib/gtm/worker.ts', code: `update({ status: "approved" })` }])).toEqual(['lib/gtm/worker.ts'])
+
+      const good = `.in('task_type', [...MANAGER_APPROVED_TASK_TYPES]); includes(MANAGER_APPROVED_TASK_TYPES); .eq('status', 'needs_approval')`
+      expect(managerApprovalWriterViolations(good)).toEqual([])
+      expect(managerApprovalWriterViolations(good.replace('includes(MANAGER_APPROVED_TASK_TYPES)', ''))).toContain('does not restrict what it approves to the allowed types')
+      expect(managerApprovalWriterViolations(good.replace(".eq('status', 'needs_approval')", ''))).toContain('does not guard its write with the status it expects')
+
+      expect(managerApprovedTypesViolations(`export const MANAGER_APPROVED_TASK_TYPES: readonly string[] = ['enrich_account', 'call_brief']`)).toEqual([])
+      expect(managerApprovedTypesViolations(`export const MANAGER_APPROVED_TASK_TYPES: readonly string[] = ['enrich_account', 'draft_outreach']`)).toContain('allows the manager to approve an email draft')
+      expect(managerApprovedTypesViolations(`export const MANAGER_APPROVED_TASK_TYPES: readonly string[] = [DRAFT_TASK_TYPE]`)).toContain('allows the manager to approve an email draft')
+      expect(managerApprovedTypesViolations(`const nothing = 1`)).toEqual(['the allowed-type list could not be found'])
     })
 
     it('a standing permission written by agent code', () => {

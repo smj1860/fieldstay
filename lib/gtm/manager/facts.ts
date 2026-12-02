@@ -2,7 +2,9 @@ import 'server-only'
 import { unwrapCount, unwrapList } from '@/lib/supabase/unwrap'
 import type { createServiceClient } from '@/lib/supabase/server'
 import { OPEN_TASK_STATUSES, isWorkerTeam, type WorkerTeam } from '../constants'
-import { REDRAFT_WINDOW_DAYS } from './apply'
+import { FOUNDER_LIST_SOURCE, REDRAFT_WINDOW_DAYS } from './apply'
+import { draftAllowance } from '../policy'
+import { readDraftCounts } from '../tasks'
 import type { InstructionFacts } from './instructions'
 
 /**
@@ -49,7 +51,7 @@ async function rejectedDraftAccounts(supabase: ServiceClient, now: Date): Promis
 }
 
 export async function loadInstructionFacts(supabase: ServiceClient, now: Date): Promise<InstructionFacts> {
-  const [failed, rejected, ownerrez, waiting, openLeadGen, openSalesOps] = await Promise.all([
+  const [failed, rejected, ownerrez, waiting, openLeadGen, openSalesOps, queued, founderList, drafts] = await Promise.all([
     failedByTeam(supabase, now),
     rejectedDraftAccounts(supabase, now),
     supabase.from('prospect_accounts').select('id', { count: 'exact', head: true })
@@ -58,6 +60,12 @@ export async function loadInstructionFacts(supabase: ServiceClient, now: Date): 
     supabase.from('agent_tasks').select('id', { count: 'exact', head: true }).eq('status', 'needs_approval'),
     supabase.from('agent_tasks').select('id', { count: 'exact', head: true }).eq('team', 'lead_gen').in('status', [...OPEN_TASK_STATUSES]),
     supabase.from('agent_tasks').select('id', { count: 'exact', head: true }).eq('team', 'sales_ops').in('status', [...OPEN_TASK_STATUSES]),
+    supabase.from('prospect_accounts').select('id', { count: 'exact', head: true })
+      .eq('status', 'queued').not('email', 'is', null).neq('email_status', 'bounced'),
+    supabase.from('prospect_accounts').select('id', { count: 'exact', head: true })
+      .like('source', FOUNDER_LIST_SOURCE).ilike('pms', 'OwnerRez').in('status', ['new', 'researching', 'needs_contact_info', 'queued'])
+      .not('email', 'is', null).neq('email_status', 'bounced'),
+    readDraftCounts(supabase, now),
   ])
   return {
     failedByTeam:           failed,
@@ -66,5 +74,8 @@ export async function loadInstructionFacts(supabase: ServiceClient, now: Date): 
     waitingForApproval:     unwrapCount(waiting, { site: `${SITE}.waiting` }),
     openLeadGenTasks:       unwrapCount(openLeadGen, { site: `${SITE}.openLeadGen` }),
     openSalesOpsTasks:      unwrapCount(openSalesOps, { site: `${SITE}.openSalesOps` }),
+    queuedReadyAccounts:      unwrapCount(queued, { site: `${SITE}.queued` }),
+    founderListReadyAccounts: unwrapCount(founderList, { site: `${SITE}.founderList` }),
+    draftAllowance:           draftAllowance(drafts),
   }
 }

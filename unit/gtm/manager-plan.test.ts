@@ -18,7 +18,7 @@ import { fakeSupabase, type Scripted } from './fake-supabase'
 
 const on = (team: string) => ({ team, enabled: true, autonomy: 'propose_only', daily_task_cap: 10, daily_cost_cap_cents: 100 })
 const settingsOn = { data: [on('global'), on('manager')], error: null }
-const quiet = { failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0 }
+const quiet = { failedByTeam: {}, rejectedDraftAccounts: 0, ownerrezNeedingContact: 0, waitingForApproval: 0, openLeadGenTasks: 0, openSalesOpsTasks: 0, queuedReadyAccounts: 6, founderListReadyAccounts: 0, draftAllowance: 0 }
 const busy = { ...quiet, failedByTeam: { lead_gen: 3 }, rejectedDraftAccounts: 2, ownerrezNeedingContact: 31 }
 
 function world(script: Record<string, Scripted[]>) {

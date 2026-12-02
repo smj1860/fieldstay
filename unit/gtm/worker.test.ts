@@ -166,6 +166,70 @@ describe('workOne: a team whose drafts a person finishes', () => {
   })
 })
 
+describe('workOne: the manager approves routine output', () => {
+  const WITH_MANAGER = [...ON, setting('manager', true)]
+  const claimed = [{ data: null, error: null }, { data: { id: 't1' }, error: null }]   // nothing approved, one pending
+  const notPaused = { data: [], error: null }
+
+  it('approves a routine proposal itself, so it never waits for a person', async () => {
+    const { reg } = registry()
+    const { client, calls } = world({
+      settings: WITH_MANAGER,
+      selects: [...claimed, notPaused],
+      updates: [{ data: row(), error: null }, { data: { id: 't1' }, error: null }, { data: { id: 't1' }, error: null }],
+    })
+    expect(await workOne(client, 'rev_ops', reg, NOW)).toMatchObject({ result: 'proposed' })
+    const updates = calls.filter((c) => c.op === 'update')
+    expect(updates[1].payload).toMatchObject({ status: 'needs_approval' })
+    expect(updates[2].payload).toMatchObject({ status: 'approved', decided_by: null, decision_note: expect.stringContaining('manager') })
+  })
+
+  it('leaves a routine proposal for a person while the manager is off', async () => {
+    const { reg } = registry()
+    const { client, calls } = world({
+      selects: claimed,
+      updates: [{ data: row(), error: null }, { data: { id: 't1' }, error: null }],
+    })
+    await workOne(client, 'rev_ops', reg, NOW)
+    expect(calls.filter((c) => c.op === 'update')).toHaveLength(2)
+  })
+
+  it('leaves it for a person once the manager has paused itself after approvals that failed', async () => {
+    const { reg } = registry()
+    const { client, calls } = world({
+      settings: WITH_MANAGER,
+      selects: [...claimed, { data: [{ status: 'failed' }, { status: 'failed' }, { status: 'failed' }], error: null }],
+      updates: [{ data: row(), error: null }, { data: { id: 't1' }, error: null }],
+    })
+    expect(await workOne(client, 'rev_ops', reg, NOW)).toMatchObject({ result: 'proposed' })
+    expect(calls.filter((c) => c.op === 'update')).toHaveLength(2)
+  })
+
+  // The one output a person keeps judging.
+  it('never approves an email draft, even with the manager on', async () => {
+    const draftReg: HandlerRegistry = { draft_outreach: { run: vi.fn(async () => ({ kind: 'propose' as const, output: { subject: 's' } })) } }
+    const { client, calls } = world({
+      settings: [...WITH_MANAGER, setting('sales_ops', true)],
+      selects: [{ data: { id: 't1' }, error: null }],
+      updates: [{ data: row({ team: 'sales_ops', task_type: 'draft_outreach' }), error: null }, { data: { id: 't1' }, error: null }],
+    })
+    expect(await workOne(client, 'sales_ops', draftReg, NOW)).toMatchObject({ result: 'proposed' })
+    expect(calls.filter((c) => c.op === 'update')).toHaveLength(2)
+    expect(calls.filter((c) => c.op === 'update')[1].payload).toMatchObject({ status: 'needs_approval' })
+  })
+
+  it('keeps the proposal and reports a warning when approving fails, instead of failing the work', async () => {
+    const { reg } = registry()
+    const { client } = world({
+      settings: WITH_MANAGER,
+      selects: [...claimed, notPaused],
+      updates: [{ data: row(), error: null }, { data: { id: 't1' }, error: null }, { data: null, error: { message: 'boom' } }],
+    })
+    expect(await workOne(client, 'rev_ops', reg, NOW)).toMatchObject({ result: 'proposed' })
+    expect(reportError).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ site: 'gtm.worker.managerApproval' }))
+  })
+})
+
 describe('workOne: failures', () => {
   it('retries a task whose work threw: back to pending, attempt counted, reported', async () => {
     const { reg } = registry({ run: (async () => { throw new Error('site down') }) as never })

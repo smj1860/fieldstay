@@ -298,6 +298,7 @@ const ENQUEUE_MESSAGES: Record<Extract<EnqueueResult, { ok: false }>['reason'], 
   too_deep:  'This task is too many handoffs deep.',
   task_cap:  'Sales Ops has reached its daily task cap.',
   cost_cap:  'Sales Ops has reached its daily spend cap.',
+  draft_cap: 'The daily draft limit has been reached.',
   duplicate: 'A call brief for this account was already requested today. Check the approval inbox.',
 }
 
@@ -511,6 +512,7 @@ const QUEUE_REFUSALS: Record<Extract<EnqueueResult, { ok: false }>['reason'], st
   too_deep:  'This task is too many handoffs deep.',
   task_cap:  'Lead Gen has reached its daily task cap.',
   cost_cap:  'Lead Gen has reached its daily spend cap.',
+  draft_cap: 'The daily draft limit has been reached.',
   duplicate: 'A queue suggestion was already requested today. Check the approval inbox.',
 }
 

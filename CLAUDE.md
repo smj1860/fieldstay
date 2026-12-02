@@ -902,10 +902,8 @@ are hints), one step per unit of work, concurrency 1 per team. The step loop liv
   match. Ranking within the qualifiers is by facts on the row (both criteria, a named contact, a size
   near 10 to 50) because the offline scorer has written no fit score yet (`score_a`, `score_b`, `track`,
   `bucket` and `gate` are all NULL). The proposal lists who, where and why and carries no email address.
-  **OPEN QUESTION: who approves.** Today a person approves in the inbox, which is the design's invariant
-  (every cross-team handoff has a human gate, and the manager is observe-only). The founder asked for "the
-  manager" to approve queue moves; whether that means the manager AGENT is unresolved. See the note in the
-  session that wrote this before changing the manager's role.
+  **WHO APPROVES: resolved 2026-12-02.** The founder decided the manager approves queue moves and the other
+  routine worker output itself; see "The manager runs the loop" below. A person approves email drafts only.
 - **Lead Gen does not read LinkedIn or Facebook, and should not.** Meta removed the Groups API for third
   parties on 2024-04-22, so there is no sanctioned way to read a group's feed or members, and LinkedIn's
   User Agreement (section 8.2) bans scraping and automation, public data included, with no groups API at
@@ -986,23 +984,44 @@ are hints), one step per unit of work, concurrency 1 per team. The step loop liv
   warranted type a person has. They cannot disagree. Deterministic, no model, every condition names the count it
   read. The plan stays quiet while the inbox holds 10 or more items, while a previous plan is still unanswered,
   for a type a person rejected in the last 7 days, and for a type already handed over; it proposes at most 3.
-  The standing runner stops at `MANAGER_DAILY_ACTION_CAP` (6) runs a Central day. A condition that stays true is
+  The standing runner stops at `MANAGER_DAILY_ACTION_CAP` (8) runs a Central day (raised from 6 on 2026-12-02 when a seventh type was added). A condition that stays true is
   acted on at most once per minimum gap, so a task that keeps failing is retried daily (bounded by that gap, the
   25-task cap and the team caps) rather than every run; a per-task retry count would need a column and is not built.
   **Not built, in order, and each needs the one before it to have held:** (5) an approve and reject rate per
   worker task type on the dashboard, as EVIDENCE of which outputs a person accepts nearly every time (the same
-  shape as Draft quality: it reports and draws no conclusion); (6) the manager approving the LOW-RISK worker
-  outputs a person has accepted nearly every time (saving a contact found on a prospect's own site, moving
-  accounts to `queued`), behind a hold window of a few hours in which a person can veto, and a pause the moment
-  the reject rate rises; (7) outcome tracking (replies, meetings per action) reported as evidence, never as an
+  shape as Draft quality: it reports and draws no conclusion); (6) BUILT 2026-12-02 by the founder's own
+  decision, ahead of (5) and narrower than first described: see "The manager runs the loop" below; (7) outcome tracking (replies, meetings per action) reported as evidence, never as an
   automatic weight change, like the friction loop.
   **Rules that do not move without a design re-review with the founder:** the catalog is the ceiling, and every
   action only queues work; **no agent contacts a person, ever, until the two open decisions below are made on
   purpose** (sending from inside FieldStay, and any voice path); the manager's `autonomy` stays `propose_only`
-  and a grant is per type and a person's click; nothing in agent code writes `standing: true`; the master
-  switch stops everything; a cap fails closed. Step 6 changes who approves worker output, which is exactly the
-  invariant the Queue proposals bullet's OPEN QUESTION is about, so it is a decision for the founder, not a
-  refactor, and must never be built as a side effect of something else.
+  and a grant is per type; nothing in agent code writes `standing: true`; the master switch stops everything; a
+  cap fails closed; **an email draft is approved by a person, never by the manager.**
+- **The manager runs the loop (2026-12-02): the founder's decision, and the only thing a person approves now is
+  an email draft.** Four parts, each pinned by a test:
+  (1) **The manager approves routine worker output itself** (`MANAGER_APPROVED_TASK_TYPES` in `lib/gtm/policy.ts`:
+  `enrich_account`, `queue_candidates`, `weekly_funnel_report`, `call_brief`, each safe for a stated reason in
+  that file). The worker does it right after a task lands in `needs_approval` (`approveRoutineOutput` in
+  `worker.ts`), and a daily sweep (`approve-routine` step of `cron-gtm-manager-standing`) clears anything that
+  slipped past or was already waiting. Both go through `approveAsManager()`/`approveRoutineBacklog()` in
+  `tasks.ts`, the ONLY agent code allowed to write an approved status (`gtm-agent-boundaries`). The decider is
+  recorded as `decided_by = NULL` with `decision_note = MANAGER_APPROVAL_NOTE`; the UPDATE guards on
+  `status = 'needs_approval'`, so a person who decided first is never overwritten, and a person can still cancel
+  an approved task before it runs. There is no hold window (the founder asked for hands-off).
+  (2) **It pauses itself.** If 3 of its last 10 settled approvals then FAILED (`autoApprovalPaused`), it stops
+  approving until a person looks; the proposals simply wait in the inbox. It also does nothing while the master
+  switch or the manager is off.
+  (3) **Daily draft limit: `DAILY_DRAFT_CAP` (6), enforced in `enqueueTask()`** for `draft_outreach` created by
+  anything but a person: at most 6 started per Central day AND at most 6 waiting on a person (needs approval, or
+  approved and not yet sent). A person asking for a draft by hand is exempt. The refusal is `draft_cap`.
+  (4) **Every manager action is a standing permission, and the founder granted them all in one sentence.** The
+  grant is data in `20261202180000_manager_runs_the_loop.sql` (`granted_by` is the first `platform_staff` admin), because nothing in agent code may write `standing: true`. Each is still revocable per type from the
+  dashboard. A seventh type, `draft_first_touch`, drafts a first email for `queued` accounts (OwnerRez first)
+  up to the day's allowance, and `draft_meeting_requests` and `propose_queue_candidates` became CONDITION
+  triggers, so the daily loop is: enrich (OwnerRez without an email) -> Lead Gen proposes `queued` accounts when
+  fewer than 6 are ready -> drafts for the founder's own list first, then queued accounts, within the limit.
+  Facts the conditions read: `queuedReadyAccounts`, `founderListReadyAccounts`, `draftAllowance`.
+  Still true: no agent sends, calls or texts anyone. Approving a draft means "good to send"; the person sends it.
 - **"They replied" (`markProspectReplied`, 2026-11-19) is how a reply gets into the system, because
   nothing reads an inbox.** Email goes out from the founder's own mailbox, so a prospect's answer
   reaches FieldStay only when a person says so (a button in an account's edit window, with an optional

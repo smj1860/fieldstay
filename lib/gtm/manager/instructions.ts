@@ -28,6 +28,7 @@ export const ACTION_KINDS = [
   'redraft_rejected',
   'enrich_ownerrez',
   'draft_meeting_requests',
+  'draft_first_touch',
 ] as const
 export type ActionKind = (typeof ACTION_KINDS)[number]
 
@@ -81,6 +82,12 @@ export const ACTION_CATALOG: Record<ActionKind, CatalogEntry> = {
     description: 'Asks Sales Ops to write a first email, asking to meet face to face, to the OwnerRez accounts you supplied in a list that have an email and have not been contacted. You review and send every draft yourself. At most 5 at a time.',
     takesTeam:   false,
     takesLimit:  true,
+  },
+  draft_first_touch: {
+    label:       'Draft first emails for queued accounts',
+    description: 'Asks Sales Ops to write a first email for accounts that are queued and ready (OwnerRez accounts first), as many as today\'s draft limit allows. You review and send every draft yourself.',
+    takesTeam:   false,
+    takesLimit:  false,
   },
 }
 
@@ -378,6 +385,12 @@ export interface InstructionFacts {
   /** open (queued, working, waiting or approved) tasks per team, so a batch is not piled onto an unfinished one */
   openLeadGenTasks:        number
   openSalesOpsTasks:       number
+  /** accounts queued for a first email, with a working email address */
+  queuedReadyAccounts:     number
+  /** accounts from a list a person supplied that have an email and no email sent yet */
+  founderListReadyAccounts: number
+  /** how many more drafts the daily limit allows right now */
+  draftAllowance:          number
 }
 
 export function renderFacts(facts: InstructionFacts): string {
@@ -391,6 +404,8 @@ export function renderFacts(facts: InstructionFacts): string {
     `- OwnerRez accounts with no email yet: ${facts.ownerrezNeedingContact}`,
     `- Items waiting for the person's approval: ${facts.waitingForApproval}`,
     `- Open Lead Gen tasks: ${facts.openLeadGenTasks}. Open Sales Ops tasks: ${facts.openSalesOpsTasks}`,
+    `- Accounts queued and ready for a first email: ${facts.queuedReadyAccounts}. Accounts from the person's lists ready for one: ${facts.founderListReadyAccounts}`,
+    `- Email drafts the daily limit still allows today: ${facts.draftAllowance}`,
   ].join('\n')
 }
 
